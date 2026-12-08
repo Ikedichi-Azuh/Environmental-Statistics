@@ -22,7 +22,5 @@ This lecture distinguishes between two important sources of model misspecificati
 
 ## Material availability
 
-**Materials not yet available.**
-
-Materials will be released on **08 December 2026** from **09:30** (Berlin time).
+**Materials available.**
 
