@@ -18,7 +18,7 @@ In this lecture we cover:
 -   Limitations of the bootstrap  
 -   The jackknife: leave-one-out resampling and variance estimation
 -   Comparison of uncertainty estimates from OLS, jackknife, and bootstrap
--   Practical implementation in R using for-loops and simulation-based inference
+-   Practical implementation in R
 
 ---
 
