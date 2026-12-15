@@ -24,7 +24,5 @@ In this lecture we cover:
 
 ## Material availability
 
-**Materials not yet available.**
-
-Materials will be released on **15 December 2026** from **09:00** (Berlin time).
+**Materials available.**
 
