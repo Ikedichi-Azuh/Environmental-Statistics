@@ -1,0 +1,830 @@
+---
+title: "Lecture 10: Recapitulation 2"
+subtitle: "Environmental Statistics"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 7, fig.height = 4)
+set.seed(10)
+```
+
+# Introduction {-}
+
+This lecture revisits the main ideas from Lectures 6--9: simulation-based model diagnostics (Lecture 6), data imputation (Lecture 7), spatial and temporal autocorrelation with generalized least squares (GLS) and generalized additive models (GAMs) (Lecture 8), and the bootstrap (Lecture 9). The aim is not to introduce new methods, but to understand when the methods from the previous lectures are useful and how they relate to one another.
+
+A single question runs through all four lectures:
+
+> **Does the model explain the structure in the data, and are the residuals consistent with the assumptions we made about the errors?**
+
+Lecture 6 shows how to ask this question. Lecture 7 deals with data that are incomplete before we start. Lecture 8 deals with residuals that are not independent. Lecture 9 deals with uncertainty that the standard model output does not give us.
+
+The packages used in these notes are loaded here.
+
+```{r packages}
+library(DHARMa)   # simulation-based residuals (Lecture 6)
+library(mice)     # multiple imputation (Lecture 7)
+library(nlme)     # gls() and correlation structures (Lecture 8)
+library(mgcv)     # gam() and gamm() (Lecture 8)
+library(sp)       # the meuse data
+library(gstat)    # variograms
+```
+
+# Learning Objectives {-}
+
+By the end of this lecture, you should be able to:
+
+1. Read the four panels of `plot(model)` and recognise a good fit and a problem in each.
+2. Distinguish an outlier, a high-leverage point and an influential point, and use Cook's distance to find the influential ones.
+3. Explain how simulating new responses from a fitted model gives scaled residuals, and why these residuals are Uniform(0, 1) when the model is adequate.
+4. Use the DHARMa package to check a model, and tell a good fit from a problem in its plots.
+5. Recognise when missing data require imputation rather than complete-case analysis, and distinguish MCAR, MAR and MNAR.
+6. Distinguish single imputation from multiple (chained) imputation, and explain why only the second gives honest standard errors.
+7. Recognise that spatial autocorrelation is assessed in the residuals of a fitted model.
+8. Understand the purpose of variograms and correlograms.
+9. Understand how GLS accounts for spatial autocorrelation through the covariance matrix $\Sigma = \sigma^2 C$, and compute $\Sigma$ by hand for a small example.
+10. Understand how omitted predictors and spatial processes such as dispersal can generate spatial autocorrelation.
+11. Understand why a more flexible mean structure (a GAM) can reduce residual autocorrelation, and why `gamm()` is needed to model correlated errors.
+12. Recognise the ACF as a one-dimensional correlogram for temporal data.
+13. Distinguish between `s()`, `te()` and `ti()` when specifying interactions in GAMs.
+14. Understand when bootstrap methods are useful for estimating uncertainty, and what the bootstrap cannot do.
+
+# Lecture 6: Model Diagnostics Using Simulation
+
+## What does "an adequate model" mean? {#adequate}
+
+A model is adequate when its assumptions are consistent with the data. For a linear model with normal errors, this means:
+
+- the mean structure is correct (a straight line is the right shape);
+- the residuals follow the assumed distribution;
+- the variance is constant, or follows the pattern the model assumes;
+- no single observation dominates the fit.
+
+We cannot prove that a model is correct. We can check whether the data give us reasons to doubt it. The checks in this lecture are of two kinds: the standard residual plots from `plot(model)`, and simulation-based residuals, which work for any model from which we can simulate data.
+
+## Reading `plot(model)`
+
+Calling `plot()` on a fitted `lm` gives four diagnostic plots. Each one checks a different assumption. For each plot, the examples below show a good fit (Case 1) next to a problem (Case 2). The data are simulated so that we know what is wrong.
+
+```{r cases}
+n <- 100
+x <- runif(n, 0, 10)
+y_good  <- 2 + 0.5 * x + rnorm(n)                       # correct model
+y_curve <- 2 + 0.4 * (x - 5)^2 + rnorm(n)               # curved mean
+y_skew  <- 2 + 0.5 * x + (rexp(n) - 1) * 2              # skewed errors
+y_het   <- 2 + 0.5 * x + rnorm(n, sd = 0.2 + 0.3 * x)   # variance grows with x
+```
+
+### Residuals vs. Fitted: checks the functional form
+
+This plot shows the residuals against the fitted values. If the mean structure is right, the residuals scatter randomly around zero, and the smoothed red line is roughly flat.
+
+A curve in the residuals means the model has the wrong shape. Here we fit a straight line to curved data, and the residuals form a U.
+
+```{r rvf, fig.height=3.6}
+par(mfrow = c(1, 2))
+plot(lm(y_good ~ x),  which = 1, main = "Case 1: good fit")
+plot(lm(y_curve ~ x), which = 1, main = "Case 2: curved mean")
+```
+
+### Normal Q--Q: checks the distribution
+
+The Q--Q plot compares the ordered residuals with the quantiles of a normal distribution. If the residuals are normal, the points follow the dotted line. If they bend away, the residuals are skewed or heavy-tailed.
+
+```{r qq, fig.height=3.6}
+par(mfrow = c(1, 2))
+plot(lm(y_good ~ x), which = 2, main = "Case 1: good fit")
+plot(lm(y_skew ~ x), which = 2, main = "Case 2: skewed residuals")
+```
+
+### Scale--Location: checks constant variance
+
+This plot shows $\sqrt{|\text{standardized residual}|}$ against the fitted values. A flat line means the spread is the same everywhere. A rising line means the variance grows with the fitted value, which is common for counts and concentrations.
+
+```{r scaleloc, fig.height=3.6}
+par(mfrow = c(1, 2))
+plot(lm(y_good ~ x), which = 3, main = "Case 1: good fit")
+plot(lm(y_het ~ x),  which = 3, main = "Case 2: variance grows")
+```
+
+### Residuals vs. Leverage: checks influence
+
+The last plot shows each point's leverage on the x-axis and its standardized residual on the y-axis. The red dashed curves mark contours of Cook's distance. A point close to or beyond a contour is influential.
+
+In the problem case below, one point sits far from the others in $x$ and far below the trend. It drags the fitted line towards itself.
+
+```{r leverage, fig.height=3.6}
+x_inf <- c(x, 14)
+y_inf <- c(y_good, 2 + 0.5 * 14 - 7)
+par(mfrow = c(1, 2))
+plot(lm(y_good ~ x),     which = 5, main = "Case 1: good fit")
+plot(lm(y_inf ~ x_inf),  which = 5, main = "Case 2: influential point")
+```
+
+## Outliers, leverage and influence {#influence}
+
+A single observation can distort a fit. It helps to separate three different ideas.
+
+- An **outlier** has an unusual $y$ for its $x$. It has a large residual, but if its $x$ is near the middle of the data, it hardly moves the line.
+- A point with **high leverage** has an unusual $x$. If it lies on the trend, its residual is small and the line barely moves.
+- An **influential** point has an unusual $x$ and also lies off the trend. It pulls the line towards itself, so removing it changes the fit.
+
+Only influential points change the model. That is why we check leverage and Cook's distance, and not only the residuals.
+
+The three quantities are available in R:
+
+- `rstandard(m)` gives the standardized residual;
+- `hatvalues(m)` gives the leverage;
+- `cooks.distance(m)` gives Cook's distance $D$, which combines the two.
+
+The next chunk adds one extra point of each kind to a clean dataset and computes all three quantities for it.
+
+```{r influence}
+set.seed(3)
+x <- runif(30, 0, 10)
+y <- 2 + 0.5 * x + rnorm(30, sd = 0.7)
+
+extra <- list(outlier     = c(5,  2 + 0.5 * 5 + 6),
+              leverage    = c(20, 2 + 0.5 * 20),
+              influential = c(20, 2 + 0.5 * 20 - 10))
+
+res <- sapply(extra, function(p) {
+  d <- data.frame(x = c(x, p[1]), y = c(y, p[2]))
+  m <- lm(y ~ x, data = d)
+  k <- nrow(d)
+  c(std_residual = unname(rstandard(m)[k]),
+    leverage     = unname(hatvalues(m)[k]),
+    cooks_D      = unname(cooks.distance(m)[k]))
+})
+round(res, 2)
+```
+
+Only the influential point has a large Cook's distance.
+
+Two rules of thumb are used to decide which points to examine: $D > 1$, and the more liberal $D > 4/n$. The contours drawn by `plot(lm)` are at $D = 0.5$ and $D = 1$. These rules are guides for which points to look at, not proof of a problem. A flagged point should be checked for a data error or an unusual situation, and the model refitted without it to see whether the conclusions change.
+
+## Simulating from the fitted model: the DHARMa idea {#dharma}
+
+The `plot(model)` plots are designed for linear models with normal errors. For a Poisson or binomial GLM, the ordinary residuals have no reason to look normal or have constant variance, even when the model is correct. We therefore need a diagnostic that works for any model from which we can simulate.
+
+The DHARMa package does this in three steps.
+
+1. **Fit the model.** This can be an `lm`, a `glm`, a mixed model and so on.
+2. **Simulate new responses** from the fitted model, many times.
+3. **Compute scaled residuals:** where does each observed value fall among its simulated values?
+
+### Step 2: simulating from the fitted model
+
+The simulated responses follow the distribution that the model assumes for the response. The table shows the R function for each common case.
+
+| Response distribution | R function |
+|:----------------------|:-----------|
+| Normal                | `rnorm(n, mean = mu, sd = sigma)` |
+| Poisson               | `rpois(n, lambda = mu)` |
+| Binomial              | `rbinom(n, size = size, prob = p)` |
+| Negative binomial     | `rnbinom(n, mu = mu, size = theta)` |
+
+Here `mu` is the fitted mean for each observation, taken from the model. For a model with $N$ observations, `fitted(m)` gives $N$ values $\mu_1, \dots, \mu_N$. We simulate 250 new values for each $\mu_i$. One simulated dataset is a single random draw. Many of them show what the model can produce.
+
+We illustrate with a Poisson regression. The data below really are Poisson, so the model is correct.
+
+```{r dharma-data}
+N   <- 100
+dat <- data.frame(x = runif(N, 0, 2))
+dat$count <- rpois(N, exp(0.5 + 0.8 * dat$x))
+
+m <- glm(count ~ x, family = poisson, data = dat)
+
+# by hand: one column per simulated dataset
+mu   <- fitted(m)
+sims <- replicate(250, rpois(length(mu), mu))
+dim(sims)   # N rows (observations) x 250 columns (simulated datasets)
+```
+
+Row $i$ of `sims` holds the 250 values simulated from $\mu_i$. Observation 1 is compared only with its own row, never with the rows of other observations.
+
+### Step 3: scaled residuals
+
+Take observation 1. Its observed value is $y_1$ and its simulated values are `sims[1, ]`. A histogram of those 250 values shows which values the model expects at this observation's predictors, and how likely each is.
+
+Accumulating the histogram gives a cumulative distribution: for each value $y$, the share of simulated values that are $\leq y$. It starts at 0 and rises to 1. The **scaled residual** is the height of this curve at the observed value $y_1$.
+
+- A scaled residual of 0 means every simulated value is larger than the observed value.
+- A scaled residual of 0.5 means half of the simulated values are larger.
+- A scaled residual of 1 means every simulated value is smaller.
+
+```{r scaled-by-hand}
+y1 <- dat$count[1]
+mean(sims[1, ] <  y1)    # share strictly below the observed value
+mean(sims[1, ] == y1)    # share equal to it
+mean(sims[1, ] <= y1)    # share at or below it
+```
+
+For counts, many simulated values can equal the observed value. The share $\leq y_1$ is then ambiguous: it could be the share strictly below, or the share at or below. DHARMa breaks the tie at random, by drawing a number uniformly between the two. This is called randomisation, and it is what keeps the residuals uniform for discrete data.
+
+```{r scaled-all}
+scaled <- sapply(seq_len(N), function(i) {
+  lo <- mean(sims[i, ] <  dat$count[i])
+  hi <- mean(sims[i, ] <= dat$count[i])
+  runif(1, lo, hi)
+})
+hist(scaled, breaks = 10, main = "Scaled residuals, by hand", xlab = "scaled residual")
+```
+
+**Why this works.** If the model is correct, the observed value is just another draw from the same distribution that produced the simulated values. Its position among them is then equally likely to be anywhere from 0 to 1. So the scaled residuals of a correct model follow a Uniform(0, 1) distribution. This is the probability integral transform. It holds for any response distribution, which is why one diagnostic works for every model.
+
+### The DHARMa workflow
+
+DHARMa carries out all three steps with one call.
+
+```{r dharma-good, fig.width=7, fig.height=4}
+library(DHARMa)
+sim <- simulateResiduals(m, n = 250)
+plot(sim)
+```
+
+The function `simulateResiduals()` simulates `n` datasets (250 by default is a good start) and returns the scaled residuals. 
+
+### Good fit vs. problem
+
+For the correct Poisson model above, the scaled residuals follow the diagonal and the quantile lines are flat. Now the same diagnostic for a model that is wrong. The data below are overdispersed counts, which a Poisson model cannot represent: their variance is larger than their mean.
+
+```{r dharma-bad, fig.width=7, fig.height=4}
+dat$count_od <- rnbinom(N, mu = exp(0.5 + 0.8 * dat$x), size = 1)
+m_bad   <- glm(count_od ~ x, family = poisson, data = dat)
+sim_bad <- simulateResiduals(m_bad, n = 250)
+plot(sim_bad)
+```
+
+An adequate model gives scaled residuals that are Uniform(0, 1). Deviations from that point to what is wrong with the model.
+
+# Lecture 7: Data Imputation
+
+## Why not just drop the missing rows?
+
+Real datasets are rarely complete. The simplest response is **complete-case analysis**: drop every row with a missing value. This is easy, but it wastes data, and it is only valid under a strong assumption about *why* the data are missing.
+
+## Missingness mechanisms
+
+The right way to handle missing data depends on the mechanism that produced the gaps.
+
+- **MCAR (missing completely at random).** The chance that a value is missing does not depend on any value, observed or unobserved. Dropping rows is unbiased, just less efficient.
+- **MAR (missing at random).** The chance that a value is missing depends on other *observed* variables, but not on the missing value itself. Standard imputation methods are valid under MAR.
+- **MNAR (missing not at random).** The chance that a value is missing depends on the missing value itself. For example, a sensor fails under extreme readings, so the highest values are the ones that go missing.
+
+### What to do for each mechanism
+
+| Mechanism | Safe | Best |
+|:----------|:-----|:-----|
+| MCAR | Drop rows | Drop or impute: either is unbiased |
+| MAR | --- | Multiple imputation (not single imputation) |
+| MNAR | --- | No clean fix: model the mechanism explicitly, or report sensitivity bounds |
+
+MNAR is the hard case. No imputation method can recover unbiased estimates from the data alone, because the information about why the values are missing is itself missing.
+
+## Single imputation
+
+Single imputation replaces each missing value by one plausible value, such as the column mean or a regression prediction. The completed dataset is then analysed as if it had been observed in full.
+
+This is easy to do, but it understates uncertainty. Every imputed value is treated as known exactly, so the standard errors are too small and the confidence intervals are too narrow. There is also a second problem for mean imputation: it shrinks the variance of the variable and weakens its relationships with other variables.
+
+## Multiple (chained) imputation
+
+Multiple imputation keeps track of the fact that the imputed values are guesses. Suppose $x_1$, $x_2$ and $x_3$ each have some missing values.
+
+1. Start by filling every gap with a simple guess, such as the column mean.
+2. Take $x_1$. Set its imputed values back to missing, fit a model $x_1 \sim x_2 + x_3$ on the rows where $x_1$ is observed, and predict the missing $x_1$ values. Add random noise to each draw, so the imputed values differ from run to run.
+3. Do the same for $x_2 \sim x_1 + x_3$ and $x_3 \sim x_1 + x_2$, using the latest imputed values.
+4. Cycle through the variables until the imputed values stabilise. This gives one completed dataset.
+5. Repeat the whole procedure $m$ times (for example $m = 20$) with different random noise. This gives $m$ completed datasets that differ in the imputed cells.
+6. Analyse each completed dataset separately, giving $m$ estimates $\hat\theta_1, \dots, \hat\theta_m$.
+7. **Pool** the results with Rubin's rules.
+
+### Rubin's rules
+
+Let $\hat\theta_j$ be the estimate from dataset $j$, and $U_j$ its squared standard error. The pooled estimate is the mean
+
+$$\bar\theta = \frac{1}{m}\sum_{j=1}^m \hat\theta_j .$$
+
+The pooled variance has two parts. The *within-imputation* variance is the usual sampling variance, averaged over datasets, $\bar U = \frac{1}{m}\sum_j U_j$. The *between-imputation* variance measures how much the estimate changes depending on which values were imputed, $B = \frac{1}{m-1}\sum_j (\hat\theta_j - \bar\theta)^2$. Together
+
+$$T = \bar U + \left(1 + \frac{1}{m}\right) B, \qquad \text{SE}(\bar\theta) = \sqrt{T}.$$
+
+The term $B$ is exactly what single imputation throws away. This is why multiple imputation gives an honest standard error, and single imputation does not.
+
+### Example in R
+
+The `nhanes` data in the `mice` package contain 25 rows with missing values in several columns. We compare three analyses of the same regression.
+
+```{r mice}
+data(nhanes)
+colSums(is.na(nhanes))
+
+# 1. complete cases
+fit_cc <- lm(chl ~ bmi + age, data = nhanes)
+
+# 2. single (mean) imputation
+nh_single <- nhanes
+for (v in names(nh_single)) {
+  nh_single[[v]][is.na(nh_single[[v]])] <- mean(nh_single[[v]], na.rm = TRUE)
+}
+fit_single <- lm(chl ~ bmi + age, data = nh_single)
+
+# 3. multiple imputation: m = 20 completed datasets, pooled with Rubin's rules
+imp      <- mice(nhanes, m = 20, seed = 1, printFlag = FALSE)
+fit_mult <- with(imp, lm(chl ~ bmi + age))
+pooled   <- summary(pool(fit_mult))
+
+se <- rbind(complete_case = summary(fit_cc)$coefficients["bmi", c("Estimate", "Std. Error")],
+            single_imp    = summary(fit_single)$coefficients["bmi", c("Estimate", "Std. Error")],
+            multiple_imp  = c(pooled$estimate[pooled$term == "bmi"],
+                              pooled$std.error[pooled$term == "bmi"]))
+colnames(se) <- c("estimate", "std.error")
+round(se, 2)
+```
+
+Compare the standard errors of the `bmi` coefficient. Single imputation treats the filled-in values as data, so its standard error is the least honest. The pooled standard error from multiple imputation includes the between-imputation variance. Because `nhanes` is tiny, the exact numbers vary with the seed, but this comparison is the point of the example.
+
+# Lecture 8: Spatial and Temporal Autocorrelation
+
+## Spatial autocorrelation is assessed in the residuals
+
+Observations that are close together are often more alike than observations that are far apart. This is spatial autocorrelation. If a model assumes independent residuals but nearby residuals are correlated, it misrepresents the dependence structure in the data.
+
+A key principle is:
+
+> **Spatial autocorrelation is assessed in the residuals, not in the response.**
+
+The question is not whether the response is spatially structured. The question is:
+
+> After fitting the model, do the residuals still show spatial structure?
+
+If they do, the model has not fully accounted for the spatial dependence.
+
+### Example: earnings across a city
+
+Suppose a city has a reserved estate for very wealthy residents. People who live there earn similar amounts to each other. We fit `earnings ~ age + education`. The neighbourhood is not in the model, so the residuals of the estate residents are still alike: they are all well above what the model predicts. Spatial structure remains in the residuals.
+
+```{r earnings, fig.width=4, fig.height=4}
+set.seed(5)
+n   <- 300
+loc <- data.frame(x = runif(n), y = runif(n),
+                  age = rnorm(n, 40, 10), educ = rnorm(n, 14, 2))
+estate <- loc$x > 0.7 & loc$y > 0.7
+loc$earn <- 10 + 0.3 * loc$age + 1.5 * loc$educ + 25 * estate + rnorm(n, sd = 4)
+
+m_earn  <- lm(earn ~ age + educ, data = loc)
+loc$res <- resid(m_earn)
+
+plot(loc$x, loc$y, pch = 19, cex = 0.8,
+     col = ifelse(loc$res > 0, "darkorange", "steelblue"),
+     xlab = "x", ylab = "y",
+     main = "Residuals of earnings ~ age + educ")
+```
+
+The orange cluster in the top right corner is the estate. Nothing in the model knows about it, so its effect sits in the residuals.
+
+## Variograms and correlograms
+
+Two tools quantify what remains in the residuals.
+
+### The variogram
+
+The variogram shows how the similarity of residuals changes with distance. For residuals $e(s)$ at location $s$ and $e(s+h)$ at a location a distance $h$ away, the **semivariance** is
+
+$$\gamma(h) = \frac{1}{2}\,\mathrm{Var}\big[e(s) - e(s+h)\big].$$
+
+It is half the average squared difference between residuals at distance $h$. When nearby residuals are alike, the differences are small and $\gamma(h)$ is low. As the points become unrelated, $\gamma(h)$ rises to a plateau. Three features describe the shape:
+
+- the **nugget** is the value at distance zero. It is the variation not explained by spatial structure, including measurement error;
+- the **range** is the distance at which the curve levels off. Beyond it, residuals are unrelated;
+- the **sill** is the level of the plateau.
+
+### The correlogram
+
+The correlogram shows the correlation between residuals as a function of distance. It is strong for close pairs and fades towards zero as the distance grows. A correlation near zero means no dependence is left at that distance.
+
+Both plots quantify the same thing. Evidence of spatial dependence is that nearby residuals are more alike than distant ones.
+
+### Example: the Meuse data
+
+The `meuse` data contain zinc concentrations in the soil along the river Meuse. We fit an ordinary regression and look at the spatial structure in its residuals.
+
+```{r meuse-ols}
+data(meuse)
+meuse_df <- meuse
+m_ols <- lm(log(zinc) ~ sqrt(dist) + elev, data = meuse_df)
+```
+
+The variogram of the residuals is computed with `gstat`.
+
+```{r meuse-variogram}
+meuse_sp     <- meuse_df
+meuse_sp$res <- resid(m_ols)
+coordinates(meuse_sp) <- ~ x + y
+
+v <- variogram(res ~ 1, meuse_sp)
+plot(v, main = "Semivariogram of OLS residuals")
+```
+
+A correlogram can be built by hand. We bin all pairs of locations by their distance and average the products of their (centred) residuals, divided by the residual variance.
+
+```{r meuse-correlogram}
+e <- resid(m_ols); e <- e - mean(e)
+D <- as.matrix(dist(meuse_df[, c("x", "y")]))
+idx    <- which(upper.tri(D), arr.ind = TRUE)
+dd     <- D[idx]
+pp     <- e[idx[, 1]] * e[idx[, 2]]
+breaks <- seq(0, 1500, by = 100)
+rho    <- tapply(pp, cut(dd, breaks), mean) / mean(e^2)
+
+plot(breaks[-length(breaks)] + 50, rho, type = "b", pch = 19,
+     xlab = "distance h (m)", ylab = expression(rho(h)),
+     main = "Correlogram of OLS residuals")
+abline(h = 0, lty = 2)
+```
+
+The residual correlation is clearly positive at short distances and falls towards zero with distance. Ordinary least squares assumed independent residuals, so it has missed this.
+
+## GLS accounts for it explicitly
+
+Ordinary least squares assumes that the errors are independent with constant variance:
+
+$$\mathrm{Cov}(\varepsilon) = \sigma^2 I.$$
+
+Generalized least squares allows a general covariance matrix:
+
+$$\mathrm{Cov}(\varepsilon) = \Sigma = \sigma^2 C.$$
+
+Here $C$ is the **correlation matrix** of the residuals. It has 1 on the diagonal, and the correlation between residuals $i$ and $j$ in position $(i, j)$. The matrix $\Sigma = \sigma^2 C$ is the **covariance matrix**: it has the variance $\sigma^2$ on the diagonal, and the covariance $\sigma^2 \rho_{ij}$ off the diagonal, where $\rho_{ij}$ is the correlation. OLS is the special case $C = I$: independent errors.
+
+For spatial data, $C$ is built from the distances $d_{ij}$ between locations, so that points close together have strongly correlated errors. In `nlme`, this is specified by the `correlation` argument. For example, `corExp` uses an exponential decay,
+
+$$\rho(d_{ij}) = \exp\left(-\frac{d_{ij}}{\text{range}}\right).$$
+
+The correlation is 1 at distance zero and falls towards 0 as the distance grows. A larger range means a slower decay.
+
+```{r meuse-gls}
+m_gls <- gls(log(zinc) ~ sqrt(dist) + elev,
+             data = meuse_df,
+             correlation = corExp(form = ~ x + y),
+             method = "REML")
+summary(m_gls)
+```
+
+In the output, the line **Parameter estimate(s): range** gives the estimated range of the exponential correlation, which is about 174 m for these data. The **Residual standard error** is $\hat\sigma$, so $\hat\sigma^2$ is the variance on the diagonal of $\Sigma$. The coefficients are the regression estimates, now with standard errors that take the correlation into account.
+
+After fitting, the normalized residuals should no longer show spatial structure. This is the principle from the start of this section applied again: model the dependence, and less dependence remains in the residuals.
+
+```{r gls-check}
+meuse_sp$res_gls <- resid(m_gls, type = "normalized")
+plot(variogram(res_gls ~ 1, meuse_sp), main = "Semivariogram of GLS residuals")
+```
+
+### Computing $\Sigma$ by hand
+
+To see what the model does, we build part of $\Sigma$ ourselves, for the first four Meuse points. The entry for points $i$ and $j$ is
+
+$$\Sigma_{ij} = \sigma^2 \cdot \exp\left(-\frac{d_{ij}}{\text{range}}\right).$$
+
+For each pair we do three steps. First the distance, $d = \sqrt{\Delta x^2 + \Delta y^2}$. Second the correlation, $\exp(-d/\text{range})$. Third the covariance, $\sigma^2$ times the correlation. With $\hat\sigma^2 = 0.4025^2 = 0.162$ and range $= 174.1$ m:
+
+| Pair | Step 1: distance | Step 2: correlation | Step 3: covariance |
+|:-----|:-----------------|:--------------------|:-------------------|
+| 1--2 | $\sqrt{47^2 + 53^2} = 70.84$ m  | $\exp(-0.407) = 0.6657$ | $0.162 \times 0.6657 = 0.1078$ |
+| 1--3 | $\sqrt{93^2 + 74^2} = 118.85$ m | $\exp(-0.683) = 0.5053$ | $0.162 \times 0.5053 = 0.0819$ |
+| 1--4 | $\sqrt{226^2 + 127^2} = 259.24$ m | $\exp(-1.489) = 0.2256$ | $0.162 \times 0.2256 = 0.0365$ |
+
+The same calculation in R, followed by a check against the matrix stored in the fitted model:
+
+```{r sigma-by-hand}
+rng    <- as.numeric(coef(m_gls$modelStruct$corStruct, unconstrained = FALSE))
+sigma2 <- sigma(m_gls)^2
+
+pts <- meuse_df[1:4, c("x", "y")]
+D4  <- as.matrix(dist(pts))
+round(sigma2 * exp(-D4 / rng), 4)            # Sigma for points 1-4, by hand
+
+R <- corMatrix(m_gls$modelStruct$corStruct)
+round(R[1, 1:4], 4)                          # correlations, from the model
+round(sigma2 * R[1, 1:4], 4)                 # covariances, from the model
+```
+
+The two should agree. The pairs that are closer together have larger covariances, which is how GLS tells the model that nearby residuals carry overlapping information.
+
+## Where does spatial autocorrelation come from?
+
+Two common sources are spatial processes such as dispersal, and omitted predictors that have a spatial pattern.
+
+### Dispersal
+
+Suppose organisms disperse across a landscape. Offspring tend to settle near their parents, so neighbouring sites contain related individuals with similar traits or similar abundances. Without dispersal, neighbours are unrelated. With dispersal, neighbours are alike, and this similarity appears in the residuals as spatial autocorrelation.
+
+### Omitted predictors
+
+Suppose the true model is
+
+$$Y = f(X_1, X_2) + \varepsilon,$$
+
+but we fit only $Y = f(X_1) + \varepsilon$. If the omitted variable $X_2$ is spatially structured (for example soil moisture), its effect stays in the residuals, and the residuals copy the spatial pattern of $X_2$.
+
+```{r omitted, fig.width=7, fig.height=2.5}
+set.seed(2)
+g <- expand.grid(x = 1:20, y = 1:20)
+g$x2 <- sin(g$x / 3) + cos(g$y / 3)         # spatially structured, not measured
+g$x1 <- rnorm(400)
+g$y_resp <- 1 + g$x1 + 2 * g$x2 + rnorm(400, sd = 0.5)
+
+m1 <- lm(y_resp ~ x1,      data = g)         # X2 omitted
+m2 <- lm(y_resp ~ x1 + x2, data = g)         # X2 included
+
+par(mfrow = c(1, 3))
+image(1:20, 1:20, matrix(g$x2, 20, 20), main = "1. X2 (not measured)",
+      xlab = "x", ylab = "y")
+image(1:20, 1:20, matrix(resid(m1), 20, 20), main = "2. Residuals without X2", 
+      xlab = "x", ylab = "y")
+image(1:20, 1:20, matrix(resid(m2), 20, 20), main = "3. Residuals with X2", 
+      xlab = "x", ylab = "y")
+```
+
+The residuals of the first model copy the pattern of $X_2$. Once $X_2$ is added, the residuals look random.
+
+This leads to an important interpretation:
+
+> **Residual spatial autocorrelation can indicate missing spatial structure in the model.**
+
+But spatial autocorrelation does not by itself identify the specific cause. Dispersal and an omitted predictor can give the same pattern.
+
+## A better mean structure can reduce residual autocorrelation
+
+A GAM represents the relationship between a predictor and the response as a smooth function instead of a straight line:
+
+$$g(\mu) = \beta_0 + s(x).$$
+
+This flexibility can sometimes reduce residual autocorrelation. Suppose an important environmental predictor has a complicated pattern. A GLM that forces a straight line leaves structure in the residuals. A GAM can follow the pattern, so more structure is explained and less is left behind.
+
+```{r gam-vs-lm, fig.width=7, fig.height=3.5}
+set.seed(8)
+d <- data.frame(x = sort(runif(200)))
+d$y <- sin(2 * pi * d$x) + rnorm(200, sd = 0.3)
+
+m_lm  <- lm(y ~ x, data = d)
+m_gam <- gam(y ~ s(x), data = d)
+
+par(mfrow = c(1, 2))
+plot(d$x, resid(m_lm),  pch = 19, cex = 0.6, main = "Residuals: straight line", 
+     xlab = "x", ylab = "residual")
+abline(h = 0, lty = 2)
+plot(d$x, resid(m_gam), pch = 19, cex = 0.6, main = "Residuals: GAM",
+     xlab = "x", ylab = "residual")
+abline(h = 0, lty = 2)
+```
+
+The straight line leaves a wave in the residuals. The GAM removes it.
+
+This does not mean that a GAM solves autocorrelation in general. A more flexible mean structure can soak up some residual dependence, but it does not model correlated errors. The function `gam()` assumes independent errors. To model the correlation itself, we use `gamm()`, which accepts a `correlation` argument, as `gls()` does:
+
+```{r gamm-syntax, eval=FALSE}
+# temporal autocorrelation
+d$time <- seq_len(nrow(d)) 
+d$lon <- runif(nrow(d))
+d$lat <- runif(nrow(d))
+
+gamm(y ~ s(x),
+     correlation = corAR1(form = ~ time),
+     data = d)
+
+# spatial autocorrelation
+gamm(y ~ s(x),
+     correlation = corExp(form = ~ lon + lat),
+     data = d)
+```
+
+In short, there are two separate problems:
+
+| Problem | Tool |
+|:--------|:-----|
+| The mean structure is wrong (nonlinear relationship) | `gam()` with smooth terms |
+| The errors are correlated (covariance structure) | `gls()` or `gamm()` with a `correlation` structure |
+
+If both problems occur, use `gamm()`: it has smooths for the mean and a correlation structure for the errors. A runnable temporal example:
+
+```{r gamm-run}
+set.seed(4)
+n_t <- 200
+dt  <- data.frame(time = 1:n_t, x = runif(n_t))
+dt$y <- sin(2 * pi * dt$x) + 0.8 * as.numeric(arima.sim(list(ar = 0.7), n = n_t))
+
+m_g  <- gam(y ~ s(x), data = dt)                                   # independent errors
+m_gm <- gamm(y ~ s(x), correlation = corAR1(form = ~ time), data = dt)
+
+coef(m_gm$lme$modelStruct$corStruct, unconstrained = FALSE)        # estimated phi
+```
+
+## GAM interactions: `s()`, `te()` and `ti()`
+
+GAMs can also represent interactions between two predictors, $x_1$ and $x_2$. The three functions have different purposes.
+
+- `s(x1)` is a smooth effect of one predictor. An interaction can also be written as a varying-coefficient smooth, `s(x1, by = "x2")`, when that is the appropriate structure.
+- `te(x1, x2)` is a tensor-product smooth: a joint surface over $x_1$ and $x_2$. It is useful when the predictors have different scales or units.
+- `ti(x1, x2)` is the tensor-product *interaction* component. It is used alongside separate main-effect smooths.
+
+The standard way to write a model with an interaction is
+
+```{r ti-model}
+set.seed(6)
+n <- 300
+dat <- data.frame(x1 = runif(n), x2 = runif(n))
+dat$y <- sin(2 * pi * dat$x1) + dat$x2 + 3 * dat$x1 * dat$x2 + rnorm(n, sd = 0.3)
+
+m_ti <- gam(y ~ s(x1) + s(x2) + ti(x1, x2), data = dat)
+summary(m_ti)
+```
+
+Here `s(x1)` is the main effect of $x_1$, `s(x2)` is the main effect of $x_2$, and `ti(x1, x2)` is their interaction: *main effect + main effect + interaction*. The model separates what each predictor does on its own from what they do together. This is why `ti()` is preferred over `te()` when the main effects are included separately.
+
+```{r ti-plot, fig.width=5, fig.height=5}
+plot(m_ti, pages = 1)
+```
+
+## Temporal autocorrelation
+
+Temporal autocorrelation is spatial autocorrelation along one dimension. The observations are ordered in time, $t_1, t_2, \dots, t_n$, and the residual $e_t$ may be correlated with $e_{t-1}$. The same principle applies as in space:
+
+> **Check the residuals for remaining temporal autocorrelation.**
+
+Three plots are useful. The residuals over time show long runs of positive or negative values when there is dependence. A lag plot shows $e_t$ against $e_{t-1}$: independent residuals give a shapeless cloud, and autocorrelated residuals fall along the diagonal. The ACF, described below, summarises the dependence at all lags.
+
+```{r temporal, fig.width=7, fig.height=5}
+set.seed(12)
+n  <- 100
+e1 <- rnorm(n)                                          # independent residuals
+e2 <- as.numeric(arima.sim(list(ar = 0.95), n = n))     # AR(1), phi = 0.95
+
+show <- function(e, title) {
+  plot(e, type = "l", xlab = "time", ylab = expression(e[t]), main = title)
+  plot(e[-n], e[-1], pch = 19, xlab = expression(e[t-1]), ylab = expression(e[t]),
+       main = paste0("lag plot, r = ", round(cor(e[-n], e[-1]), 2)))
+  acf(e, lag.max = 20, main = "ACF of residuals")
+}
+par(mfrow = c(2, 3))
+show(e1, "Independent residuals")
+show(e2, "Autocorrelated (AR1, phi = 0.95)")
+```
+
+## The ACF: a one-dimensional correlogram
+
+For regularly sampled time series, the **autocorrelation function (ACF)** is the temporal version of the spatial correlogram. At lag $k$ it measures the correlation between residuals that are $k$ time units apart:
+
+$$\rho(k) = \mathrm{Cor}(e_t, e_{t-k}).$$
+
+The ACF is the sequence $\rho(1), \rho(2), \rho(3), \dots$, drawn as a row of bars. The dashed lines in `acf()` are approximate 95% bands, at $\pm 1.96/\sqrt{n}$. If the residuals were independent, about 95% of the bars would fall inside them. A single bar outside the band is therefore not alarming; a clear pattern is.
+
+Thus, the spatial correlogram corresponds to the temporal ACF, and the temporal case is a one-dimensional version of the spatial problem. The important practical difference is that time already has a natural order, whereas spatial data need distances between locations.
+
+There are three patterns to recognise.
+
+- **Little correlation across lags.** The bars stay inside the bands. The residuals are approximately independent.
+- **Strong correlation at short lags.** The bars start high and decrease with the lag. This indicates temporal dependence.
+- **Slowly decreasing correlation.** The correlation decays only gradually with lag, which means the dependence is strong and persistent. For an AR(1) process, $\rho(k) = \phi^k$, so $\phi$ close to 1 gives a very slow decay.
+
+# Lecture 9: The Bootstrap
+
+## When do we need the bootstrap?
+
+The bootstrap is useful when we need an estimate of uncertainty, but the standard model output does not give us the interval that we need.
+
+For example, a model gives fitted values through `predict(model)`. But we may want an uncertainty interval around a quantity *derived* from the fitted model, such as a ratio of coefficients, the turning point of a curve, or a prediction that depends on a data-driven choice. For such quantities there is no standard error in the output.
+
+The bootstrap provides a general way of estimating this uncertainty. It repeatedly generates alternative datasets, refits the model, and looks at the variation. The procedure is:
+
+1. Start with the observed dataset.
+2. Resample the observations, usually with replacement. The resample has the same size as the data, so some observations appear several times and others not at all.
+3. Fit the model to the resampled dataset.
+4. Calculate the quantity of interest.
+5. Repeat many times, $B$ (for example 500 or 1000).
+6. Use the distribution of the $B$ results, $\hat\theta^{(1)}, \dots, \hat\theta^{(B)}$, to quantify the uncertainty in $\hat\theta$.
+
+The standard deviation of the $B$ estimates is the **bootstrap standard error**. The 2.5% and 97.5% quantiles give a 95% percentile interval.
+
+```{r boot-illustration, echo=FALSE, out.width="90%"}
+if (file.exists("bootstrap_illustration.png")) knitr::include_graphics("bootstrap_illustration.png")
+```
+
+## Why do we need it? An example with non-constant variance
+
+Here the spread of $y$ grows with $x$. The standard error that `lm()` reports assumes constant variance, so it is wrong. We compare it with the bootstrap, and with the truth.
+
+```{r boot-data}
+
+set.seed(2026)
+n <- 40
+sim_data <- function(n) {
+  x <- runif(n, 0, 10)
+  y <- 2 + 1.5 * x + rnorm(n, sd = 0.02 * x^3 + 0.1)   # sd grows steeply with x
+  data.frame(x, y)
+}
+dat <- sim_data(n)
+fit <- lm(y ~ x, data = dat)
+summary(fit)$coefficients
+```
+
+The bootstrap resamples *rows*, refits the model, and keeps the slope.
+
+```{r boot-fun}
+boot_slope <- function(dat, B) {
+  n <- nrow(dat)
+  replicate(B, {
+    i <- sample(n, replace = TRUE)                     # draw rows with replacement
+    coef(lm.fit(cbind(1, dat$x[i]), dat$y[i]))[2]      # refit, keep the slope
+  })
+}
+slopes <- boot_slope(dat, B = 500)
+
+c(OLS_slope = coef(fit)[["x"]],
+  lm_SE     = summary(fit)$coefficients["x", "Std. Error"],
+  boot_SE   = sd(slopes))
+quantile(slopes, c(0.025, 0.975))      # 95% percentile interval
+```
+
+```{r boot-plots, fig.width=7, fig.height=4}
+par(mfrow = c(1, 2))
+plot(dat$x, dat$y, pch = 19, col = "steelblue", xlab = "x", ylab = "y",
+     main = "Our data: spread grows with x")
+abline(fit, col = "darkorange", lwd = 2)
+hist(slopes, breaks = 15, col = "seagreen", border = "white",
+     xlab = "slope", main = "500 bootstrap refits")
+abline(v = coef(fit)[["x"]], col = "darkorange", lty = 2, lwd = 2)
+```
+
+Which standard error can we trust? One dataset cannot tell us. So we repeat the whole experiment on many datasets from the same process. The "true" standard error is the standard deviation of the slope across these datasets.
+
+```{r boot-compare, cache=FALSE}
+R <- 400
+res <- replicate(R, {
+  d <- sim_data(n)
+  f <- lm(y ~ x, data = d)
+  c(slope   = coef(f)[["x"]],
+    lm_SE   = summary(f)$coefficients["x", "Std. Error"],
+    boot_SE = sd(boot_slope(d, B = 500)))
+})
+se <- c(`lm formula` = mean(res["lm_SE", ]),
+        bootstrap    = mean(res["boot_SE", ]),
+        `true SE`    = sd(res["slope", ]))
+round(se, 2)
+barplot(se, col = c("darkorange", "seagreen", "grey20"),
+        ylab = "slope SE", main = "Slope SE: formula vs bootstrap vs truth")
+```
+
+The formula standard error is too small, so its confidence intervals are too narrow. The bootstrap does not assume constant variance and is much closer to the truth.
+
+## The whole modelling procedure, and what the bootstrap cannot do
+
+A fitted model rests on the particular dataset that we observed. There are often also decisions made after looking at the data: which predictors to include, which model structure to use, which transformation, which interactions, which of several competing models. These decisions are data-dependent, and they add uncertainty. A prediction from one fixed fitted model does not include it.
+
+The bootstrap can include it, if we repeat the **whole modelling procedure**, including the data-dependent decisions, in every resample. The example below chooses between a straight line and a quadratic by AIC, and predicts $y$ at $x = 8$. The bootstrap repeats the choice in each resample.
+
+```{r boot-procedure}
+predict_at_8 <- function(d) {
+  m1 <- lm(y ~ x, data = d)
+  m2 <- lm(y ~ x + I(x^2), data = d)
+  best <- if (AIC(m2) < AIC(m1)) m2 else m1          # data-dependent decision
+  predict(best, newdata = data.frame(x = 8))
+}
+
+est <- predict_at_8(dat)
+b   <- replicate(500, predict_at_8(dat[sample(nrow(dat), replace = TRUE), ]))
+
+c(estimate = est, boot_SE = sd(b))
+```
+
+The resulting standard error reflects the uncertainty in the choice of model as well as in its coefficients.
+
+This rests on an assumption. The bootstrap treats the observed data, and everything computed from them, as the *sole* source of uncertainty. It cannot recover uncertainty from a source that never appears in the data, such as an unmeasured confound, or a process the sampling design did not capture. Resampling the data more thoroughly does not make up for data that are an incomplete picture of the system.
+
+# Summary: Lectures 6--9 at a glance
+
+The methods in this recap address different problems.
+
+| Problem | Approach | Main idea |
+|:--------|:---------|:----------|
+| Model adequacy | Simulation-based diagnostics (DHARMa) | Simulate from the fitted model; scaled residuals should be Uniform(0, 1) |
+| Missing data | Imputation (single / multiple) | Fill in plausible values; propagate that uncertainty |
+| Spatial dependence | GLS, or `gamm()` with a nonlinear mean | Model covariance between locations |
+| Temporal dependence | ACF / correlation structure | Model dependence across time |
+| Nonlinear mean structure | GAM | Flexible smooth relationships |
+| Uncertainty | Bootstrap | Repeatedly estimate the quantity of interest |
+
+These methods are not alternatives to one another. They address different aspects of the same modelling problem, often at the same time. For example, a GAM can improve the mean structure while a correlation structure accounts for the dependence that remains in the residuals. Imputation supplies the complete dataset that modelling starts from, and the bootstrap quantifies uncertainty around a fitted quantity after the model has been specified.
+
+The main lesson of Lectures 6--9 can be stated in one sentence:
+
+> **A good statistical model should explain the structure in the data while leaving residuals that are consistent with the assumed error structure.**
