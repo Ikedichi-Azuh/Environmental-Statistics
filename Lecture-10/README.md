@@ -5,17 +5,20 @@ and how they relate to one another.
 
 ### Learning Objectives
 By the end of this lecture, you should be able to:
-- Understand when bootstrap methods are useful for estimating uncertainty.
-- Explain why the usual predict() function does not necessarily provide the uncertainty associated with all data-dependent modelling decisions.
-- Understand the purpose of variograms and correlograms for diagnosing spatial autocorrelation.
-- Recognise that spatial autocorrelation is assessed in the residuals of a fitted model.
-- Understand how GLS can account for spatial autocorrelation in model residuals.
-- Understand how omitted predictors and spatial processes such as dispersal can generate spatial autocorrelation.
-- Understand the relationship between temporal autocorrelation and spatial autocorrelation.
-- Recognise the ACF as a one-dimensional correlogram for temporal data.
-- Understand why GAMs can sometimes reduce residual spatial autocorrelation compared with simpler GLMs.
-- Use deviance-based model comparisons and the range of fitted effects as measures of the contribution of a GAM term.
-- Distinguish between s(), te(), and ti() when specifying interactions in GAMs.
+1. Read the four panels of `plot(model)` and recognise a good fit and a problem in each.
+2. Distinguish an outlier, a high-leverage point and an influential point, and use Cook's distance to find the influential ones.
+3. Explain how simulating new responses from a fitted model gives scaled residuals, and why these residuals are Uniform(0, 1) when the model is adequate.
+4. Use the DHARMa package to check a model, and tell a good fit from a problem in its plots.
+5. Recognise when missing data require imputation rather than complete-case analysis, and distinguish MCAR, MAR and MNAR.
+6. Distinguish single imputation from multiple (chained) imputation, and explain why only the second gives honest standard errors.
+7. Recognise that spatial autocorrelation is assessed in the residuals of a fitted model.
+8. Understand the purpose of variograms and correlograms.
+9. Understand how GLS accounts for spatial autocorrelation through the covariance matrix $\Sigma = \sigma^2 C$, and compute $\Sigma$ by hand for a small example.
+10. Understand how omitted predictors and spatial processes such as dispersal can generate spatial autocorrelation.
+11. Understand why a more flexible mean structure (a GAM) can reduce residual autocorrelation, and why `gamm()` is needed to model correlated errors.
+12. Recognise the ACF as a one-dimensional correlogram for temporal data.
+13. Distinguish between `s()`, `te()` and `ti()` when specifying interactions in GAMs.
+14. Understand when bootstrap methods are useful for estimating uncertainty, and what the bootstrap cannot do.
 
 ---
 
